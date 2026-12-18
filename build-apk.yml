@@ -1,0 +1,72 @@
+
+name: Compilar APK de ASCEND
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ASCEND_ANDROID_COMPLETO.zip'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Preparar y compilar APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configurar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extraer ASCEND
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f ASCEND_ANDROID_COMPLETO.zip ]; then
+            echo "No se encontro el ZIP de ASCEND"
+            exit 1
+          fi
+          mkdir -p www
+          unzip -o ASCEND_ANDROID_COMPLETO.zip -d extracted
+          test -f extracted/index.html
+          cp extracted/index.html www/index.html
+
+      - name: Crear proyecto Android
+        run: |
+          set -euo pipefail
+          npm init -y
+          npm install --save-exact @capacitor/core@6.2.1 @capacitor/android@6.2.1 @capacitor/app@6.0.2 @capacitor/camera@6.0.2
+          npm install --save-dev --save-exact @capacitor/cli@6.2.1
+          npx cap init ASCEND com.ascend.app --web-dir=www
+          npx cap add android
+          npx cap sync android
+
+      - name: Compilar APK
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Descargar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-APK-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
