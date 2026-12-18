@@ -1,0 +1,188 @@
+name: ASCEND - Generar APK Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascend-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Compilar ASCEND para Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configurar Java para Android
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Instalar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Localizar y preparar los archivos de ASCEND
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p .ascend-source www
+          SOURCE_DIR=""
+
+          # Caso 1: el index.html ya está directamente en la raíz del repositorio.
+          if [ -f "index.html" ]; then
+            SOURCE_DIR="."
+          else
+            # Caso 2: el repositorio contiene el ZIP de ASCEND. Se busca cualquier
+            # ZIP que realmente incluya un archivo index.html.
+            while IFS= read -r -d '' ZIP_FILE; do
+              if unzip -Z1 "$ZIP_FILE" | grep -Eq '(^|/)index\.html$'; then
+                echo "Se encontró el proyecto ASCEND en: $ZIP_FILE"
+                mkdir -p .ascend-source/unpacked
+                unzip -oq "$ZIP_FILE" -d .ascend-source/unpacked
+                FOUND_INDEX="$(find .ascend-source/unpacked -type f -name index.html -print -quit)"
+                if [ -n "$FOUND_INDEX" ]; then
+                  SOURCE_DIR="$(dirname "$FOUND_INDEX")"
+                  break
+                fi
+              fi
+            done < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0)
+          fi
+
+          # Caso 3: el HTML está dentro de una carpeta del repositorio.
+          if [ -z "$SOURCE_DIR" ]; then
+            FOUND_INDEX="$(find . -type f -name index.html \
+              -not -path './.git/*' \
+              -not -path './node_modules/*' \
+              -not -path './android/*' \
+              -not -path './www/*' -print -quit)"
+            if [ -n "$FOUND_INDEX" ]; then
+              SOURCE_DIR="$(dirname "$FOUND_INDEX")"
+            fi
+          fi
+
+          if [ -z "$SOURCE_DIR" ] || [ ! -f "$SOURCE_DIR/index.html" ]; then
+            echo "ERROR: No se encontró index.html ni en la raíz, ni dentro de una carpeta, ni dentro de un ZIP del repositorio."
+            echo "Sube ASCEND_ANDROID_COMPLETO.zip al repositorio o extrae su contenido."
+            echo "Contenido actual del repositorio:"
+            find . -maxdepth 3 -type f | sort | head -200
+            exit 1
+          fi
+
+          echo "Usando archivos de ASCEND desde: $SOURCE_DIR"
+          cp "$SOURCE_DIR/index.html" www/index.html
+
+          # Copiar recursos locales del paquete, si están incluidos.
+          for ITEM in assets vendor manifest.webmanifest; do
+            if [ -e "$SOURCE_DIR/$ITEM" ]; then
+              cp -a "$SOURCE_DIR/$ITEM" www/
+            fi
+          done
+
+          test -s www/index.html
+          echo "ASCEND preparado correctamente: $(wc -c < www/index.html) bytes de HTML."
+
+      - name: Preparar dependencias web y Capacitor
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+
+          npm install --save-exact \
+            @capacitor/core@7 \
+            @capacitor/android@7 \
+            @capacitor/app@7 \
+            @capacitor/camera@7 \
+            dexie@4 \
+            simple-statistics@7
+          npm install --save-dev --save-exact @capacitor/cli@7
+
+          mkdir -p www/vendor
+          cp node_modules/dexie/dist/dexie.min.js www/vendor/dexie.min.js
+          STATS_FILE="$(find node_modules/simple-statistics -type f -name 'simple-statistics.min.js' -print -quit)"
+          if [ -z "$STATS_FILE" ]; then
+            echo "ERROR: No se encontró simple-statistics.min.js en el paquete instalado."
+            exit 1
+          fi
+          cp "$STATS_FILE" www/vendor/simple-statistics.min.js
+
+          # Crear el puente local solo si el paquete no lo proporcionó.
+          if [ ! -f www/vendor/capacitor-plugins.js ]; then
+            cat > www/vendor/capacitor-plugins.js <<'JS'
+          (function (w) {
+            'use strict';
+            function exposePlugins() {
+              var cap = w.Capacitor;
+              if (!cap) return;
+              w.ASCEND_CAPACITOR_PLUGINS = Object.assign({}, cap.Plugins || {}, w.ASCEND_CAPACITOR_PLUGINS || {});
+            }
+            exposePlugins();
+            document.addEventListener('DOMContentLoaded', exposePlugins, { once: true });
+          })(window);
+          JS
+          fi
+
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.js ]; then
+            cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.ascend.app",
+            "appName": "ASCEND",
+            "webDir": "www",
+            "server": { "androidScheme": "https" }
+          }
+          JSON
+          fi
+
+      - name: Crear plataforma Android si todavía no existe
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+      - name: Sincronizar ASCEND con Android
+        run: npx cap sync android
+
+      - name: Aceptar licencias e instalar herramientas Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Compilar APK de depuración
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Publicar APK como artefacto descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-APK-Android
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
