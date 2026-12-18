@@ -1,0 +1,163 @@
+
+name: Compilar APK de ASCEND
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ASCEND_ANDROID_COMPLETO.zip"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascend-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Preparar y compilar ASCEND para Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configurar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Verificar y extraer ZIP de ASCEND
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ZIP_FILE="ASCEND_ANDROID_COMPLETO.zip"
+
+          if [[ ! -f "$ZIP_FILE" ]]; then
+            echo "::error::No existe el ZIP de ASCEND."
+            exit 1
+          fi
+
+          unzip -t "$ZIP_FILE"
+
+          rm -rf package-extracted www
+          mkdir -p package-extracted www
+          unzip -q "$ZIP_FILE" -d package-extracted
+
+          HTML_FILE="$(find package-extracted -type f \( -name 'index.html' -o -name 'ASCEND*.html' \) -print -quit)"
+
+          if [[ -z "$HTML_FILE" ]]; then
+            echo "::error::No se encontró el HTML principal."
+            exit 1
+          fi
+
+          HTML_DIR="$(dirname "$HTML_FILE")"
+          cp -a "$HTML_DIR"/. www/
+
+          if [[ ! -s www/index.html ]]; then
+            HTML_FILE="$(find www -maxdepth 1 -type f -name 'ASCEND*.html' -print -quit)"
+            if [[ -z "$HTML_FILE" ]]; then
+              echo "::error::No se pudo preparar el HTML."
+              exit 1
+            fi
+            cp "$HTML_FILE" www/index.html
+          fi
+
+          find www -maxdepth 3 -type f -print
+
+      - name: Crear configuración de Capacitor
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cat > package.json <<'EOF'
+          {
+            "name": "ascend-android",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "6.2.1",
+              "@capacitor/app": "6.0.2",
+              "@capacitor/camera": "6.0.2",
+              "@capacitor/core": "6.2.1"
+            },
+            "devDependencies": {
+              "@capacitor/cli": "6.2.1"
+            }
+          }
+          EOF
+
+          npm install
+
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.ascend.app",
+            "appName": "ASCEND",
+            "webDir": "www",
+            "bundledWebRuntime": false,
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          EOF
+
+      - name: Generar proyecto Android
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          npx cap add android
+          npx cap sync android
+
+      - name: Verificar proyecto Android
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -f android/gradlew
+          test -f android/app/src/main/AndroidManifest.xml
+          test -f android/app/src/main/assets/public/index.html
+
+      - name: Compilar APK de depuración
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Comprobar APK generada
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [[ ! -s "$APK_PATH" ]]; then
+            echo "::error::No se generó la APK."
+            find android/app/build/outputs -maxdepth 6 -type f -print || true
+            exit 1
+          fi
+
+          mkdir -p output
+          cp "$APK_PATH" output/ASCEND-debug.apk
+          sha256sum output/ASCEND-debug.apk | tee output/SHA256SUMS.txt
+
+      - name: Subir APK descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-APK-Android
+          path: |
+            output/ASCEND-debug.apk
+            output/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
