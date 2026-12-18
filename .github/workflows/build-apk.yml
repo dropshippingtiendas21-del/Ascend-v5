@@ -1,0 +1,149 @@
+name: ASCEND - Generar APK Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - "**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascend-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Compilar ASCEND para Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Comprobar archivo principal
+        shell: bash
+        run: |
+          if [ ! -f index.html ]; then
+            echo "ERROR: No se encontró index.html en la raíz del repositorio."
+            echo "Extrae el ZIP de ASCEND y deja index.html directamente en la raíz."
+            exit 1
+          fi
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configurar Java para Android
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Instalar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Preparar proyecto web y dependencias de ASCEND
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # No se modifica el index.html original: se copia a la carpeta web de Capacitor.
+          mkdir -p www/vendor
+          cp index.html www/index.html
+
+          # Crear package.json solo si el repositorio todavía no lo tiene.
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+
+          # Capacitor 7 usa Node 20 y Java 21, combinación estable para esta compilación.
+          npm install --save-exact \
+            @capacitor/core@7 \
+            @capacitor/android@7 \
+            @capacitor/app@7 \
+            @capacitor/camera@7 \
+            dexie@4 \
+            simple-statistics@7
+          npm install --save-dev --save-exact @capacitor/cli@7
+
+          # ASCEND carga estas dos librerías desde rutas locales; se incluyen en el APK.
+          cp node_modules/dexie/dist/dexie.min.js www/vendor/dexie.min.js
+          STATS_FILE="$(find node_modules/simple-statistics -type f -name 'simple-statistics.min.js' -print -quit)"
+          if [ -z "$STATS_FILE" ]; then
+            echo "ERROR: No se encontró simple-statistics.min.js dentro del paquete instalado."
+            exit 1
+          fi
+          cp "$STATS_FILE" www/vendor/simple-statistics.min.js
+
+          # Puente compatible con el acceso a plugins nativos que hace ASCEND.
+          if [ ! -f www/vendor/capacitor-plugins.js ]; then
+            cat > www/vendor/capacitor-plugins.js <<'JS'
+          (function (w) {
+            'use strict';
+            function exposePlugins() {
+              var cap = w.Capacitor;
+              if (!cap) return false;
+              var plugins = cap.Plugins || {};
+              w.ASCEND_CAPACITOR_PLUGINS = Object.assign({}, plugins, w.ASCEND_CAPACITOR_PLUGINS || {});
+              return true;
+            }
+            exposePlugins();
+            document.addEventListener('DOMContentLoaded', exposePlugins, { once: true });
+          })(window);
+          JS
+          fi
+
+          # Configuración no interactiva: evita preguntas durante GitHub Actions.
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.js ]; then
+            cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.ascend.app",
+            "appName": "ASCEND",
+            "webDir": "www",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          JSON
+          fi
+
+      - name: Crear plataforma Android si todavía no existe
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+      - name: Sincronizar ASCEND con Android
+        run: npx cap sync android
+
+      - name: Instalar plataformas y herramientas Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Compilar APK de depuración
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Publicar APK como artefacto descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-APK-Android
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
